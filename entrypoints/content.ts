@@ -30,6 +30,7 @@ import {
   fingerprintGeminiWindows,
   geminiUsagePathFor,
   isGeminiUsagePath,
+  resolveGeminiUsageResponse,
   scrapeGeminiUsagePage,
 } from '@/lib/gemini-usage';
 import { parseUsage, redactSchema } from '@/lib/usage-engine';
@@ -664,9 +665,10 @@ export default defineContentScript({
         (async () => {
           const ac = new AbortController();
           const timer = setTimeout(() => ac.abort(), 10_000);
+          let detectedSlot: string | null = null;
           try {
-            const slot = detectGeminiAccountSlot(location.href, document);
-            if (!slot) {
+            detectedSlot = detectGeminiAccountSlot(location.href, document);
+            if (!detectedSlot) {
               browser.runtime.sendMessage({ type: 'CHECK_GEMINI_ACCOUNT', accountSlot: null }).catch(() => {});
               sendResponse({
                 ok: false,
@@ -678,41 +680,46 @@ export default defineContentScript({
               });
               return;
             }
-            const res = await fetch(geminiUsagePathFor(location.pathname), {
+            const res = await fetch(geminiUsagePathFor(location.pathname, detectedSlot), {
               credentials: 'include',
               headers: { accept: 'text/html' },
               signal: ac.signal,
             }).catch(() => null);
+            let canAcceptSsrResponse = !!res?.ok;
             if (res?.url) {
-              try {
-                if (new URL(res.url).hostname.toLowerCase() !== 'gemini.google.com') {
-                  browser.runtime.sendMessage({ type: 'CHECK_GEMINI_ACCOUNT', accountSlot: null }).catch(() => {});
+              const resolved = resolveGeminiUsageResponse(res.url);
+              if (!resolved) {
+                canAcceptSsrResponse = false;
+              } else if (!resolved.isGeminiHost) {
+                browser.runtime.sendMessage({ type: 'CHECK_GEMINI_ACCOUNT', accountSlot: null }).catch(() => {});
+                sendResponse({
+                  ok: false,
+                  accountSlot: null,
+                  planTier: null,
+                  windows: [],
+                  mode: 'passive',
+                  fallbackToTab: true,
+                });
+                return;
+              } else if (!resolved.isUsagePath || resolved.accountSlot !== detectedSlot) {
+                canAcceptSsrResponse = false;
+              }
+            }
+            if (res && canAcceptSsrResponse) {
+              const html = await res.text().catch(() => null);
+              if (html) {
+                const extracted = extractGeminiUsageFromHtml(html);
+                if (extracted.windows.length > 0) {
                   sendResponse({
-                    ok: false,
-                    accountSlot: null,
-                    planTier: null,
-                    windows: [],
-                    mode: 'passive',
-                    fallbackToTab: true,
+                    ok: true,
+                    accountSlot: detectedSlot,
+                    planTier: extracted.planTier,
+                    windows: extracted.windows,
+                    mode: 'explicit_sync',
+                    fallbackToTab: false,
                   });
                   return;
                 }
-              } catch {
-                // Ignore malformed response URL and fall back below.
-              }
-            }
-            if (res?.ok) {
-              const extracted = extractGeminiUsageFromHtml(await res.text());
-              if (extracted.windows.length > 0) {
-                sendResponse({
-                  ok: true,
-                  accountSlot: slot,
-                  planTier: extracted.planTier,
-                  windows: extracted.windows,
-                  mode: 'explicit_sync',
-                  fallbackToTab: false,
-                });
-                return;
               }
             }
             if (isGeminiUsagePath(location.pathname)) {
@@ -729,7 +736,7 @@ export default defineContentScript({
             }
             sendResponse({
               ok: false,
-              accountSlot: slot,
+              accountSlot: detectedSlot,
               planTier: null,
               windows: [],
               mode: 'passive',
@@ -738,7 +745,7 @@ export default defineContentScript({
           } catch {
             sendResponse({
               ok: false,
-              accountSlot: null,
+              accountSlot: detectedSlot,
               planTier: null,
               windows: [],
               mode: 'passive',

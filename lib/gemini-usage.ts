@@ -75,13 +75,23 @@ const DEFAULT_LABELS: Record<GeminiBucketId, { kind: Extract<BucketKind, 'sessio
 
 const USAGE_PATH_RE = /^\/(?:u\/\d+\/)?usage\/?$/i;
 const ACCOUNT_PATH_RE = /^\/u\/(\d+)(?:\/|$)/i;
+const ACCOUNT_SLOT_RE = /^u:(\d+)$/;
 const LIST_ARIA_RE = /usage|limit|window|nutzung|utilisation|uso|utilizzo|使用|사용/i;
 const RESET_HINT_RE =
   /resets?|renews?|réinitialis|zurückgesetzt|zurueckgesetzt|se restablece|redefin|ripristin|リセット|重置|重設|초기화/i;
-const REMAINING_WORD_RE = /\b(remaining|left|restante[s]?|verbleibend|restant[e]?s?|rimast[oi])\b|残り|剩余|剩餘|남음/i;
-const USED_WORD_RE = /\b(used|utilis|verwendet|usad[oa]|utilizzat[oa])\b|使用|사용/i;
+const PERCENT_TOKEN_RE = /(?<![\d.,+\-\u2212])([+\-\u2212]?\d+(?:[.,]\d+)*)\s*%/g;
+const TRAILING_USED_RE =
+  /^\s*(?:[:\-–—]\s*)?(?:(?:used|utilis[eéè](?:es?|s)?|verwendet|verbraucht|usad[oa]s?|utilizzat[oa]s?)(?=$|[\s.,;:!?()[\]/·•\-–—])|(?:已?使用(?:済み|済|中|量)?|사용(?:됨|함|량)?))/i;
+const TRAILING_REMAINING_RE =
+  /^\s*(?:[:\-–—]\s*)?(?:(?:remaining|left|restante?s?|verbleibend(?:e[rn]?)?|rimast[oi])(?=$|[\s.,;:!?()[\]/·•\-–—])|(?:残り|剩余|剩餘|남음)(?!\s*\d))/i;
+const LEADING_REMAINING_RE =
+  /(?:(?:^|[\s.,;:!?()[\]/·•\-–—])(?:remaining|left|restante?s?|verbleibend(?:e[rn]?)?|rimast[oi]|il\s+reste)|(?:残り|剩余|剩餘|남음|남은))\s*(?:[:\-–—]\s*)?$/i;
+const LEADING_USED_RE =
+  /(?:(?:^|[\s.,;:!?()[\]/·•\-–—])(?:used|utilis[eéè](?:es?|s)?|verwendet|verbraucht|usad[oa]s?|utilizzat[oa]s?)|(?:已?使用(?:済み|済)?|사용(?:됨|함)?))\s*(?:[:\-–—]\s*)?$/i;
 const PLAN_TIER_BADGE_RE = /^(?:FREE|PLUS|PRO|ULTRA)$/i;
 const SIGNED_IN_SELECTOR = '[data-usage-island-root], a[href*="SignOutOptions"], user-query, model-response';
+const CONVERSATION_LINK_EXCLUDE_SELECTOR =
+  'user-query, model-response, .user-query-container, .model-response-container, query-content, response-content, message-content, [data-test-id="user-query"], [data-test-id="model-response"]';
 
 const FIVE_HOUR_TERMS = [
   'current usage',
@@ -242,9 +252,55 @@ export function isGeminiUsagePath(pathname: string): boolean {
   return USAGE_PATH_RE.test(pathname);
 }
 
-export function geminiUsagePathFor(pathname: string): string {
-  const match = pathname.match(ACCOUNT_PATH_RE);
-  return match ? `/u/${match[1]}/usage` : '/usage';
+export function geminiUsagePathFor(pathname: string, accountSlot?: string | null): string {
+  const slotMatch = typeof accountSlot === 'string' ? accountSlot.match(ACCOUNT_SLOT_RE) : null;
+  const pathMatch = pathname.match(ACCOUNT_PATH_RE);
+  if (slotMatch) {
+    if (pathMatch && pathMatch[1] === slotMatch[1]) {
+      return `/u/${slotMatch[1]}/usage`;
+    }
+    return slotMatch[1] === '0' ? '/usage' : `/u/${slotMatch[1]}/usage`;
+  }
+  return pathMatch ? `/u/${pathMatch[1]}/usage` : '/usage';
+}
+
+export function geminiUsageUrlForSlot(accountSlot?: string | null): string {
+  return `https://gemini.google.com${geminiUsagePathFor('/usage', accountSlot)}`;
+}
+
+/**
+ * Inspect the final URL of a fetched or open Gemini usage response/tab to determine
+ * whether it stays on `gemini.google.com`, points to a usage page, and which account slot it represents.
+ */
+export function resolveGeminiUsageResponse(
+  responseUrl: string,
+): { isGeminiHost: boolean; isUsagePath: boolean; accountSlot: string | null } | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(responseUrl);
+  } catch {
+    return null;
+  }
+  if (!isGeminiHost(parsed.hostname)) {
+    return { isGeminiHost: false, isUsagePath: false, accountSlot: null };
+  }
+  const usagePath = isGeminiUsagePath(parsed.pathname);
+  const pathMatch = parsed.pathname.match(ACCOUNT_PATH_RE);
+  if (pathMatch) {
+    return { isGeminiHost: true, isUsagePath: usagePath, accountSlot: `u:${pathMatch[1]}` };
+  }
+  const authUser = parsed.searchParams.get('authuser');
+  if (authUser && /^\d+$/.test(authUser)) {
+    return { isGeminiHost: true, isUsagePath: usagePath, accountSlot: `u:${authUser}` };
+  }
+  return { isGeminiHost: true, isUsagePath: usagePath, accountSlot: 'u:0' };
+}
+
+/** Return the effective account slot for an open Gemini usage tab URL, or `null` if it is not a usage tab. */
+export function getGeminiUsageTabSlot(url: string | undefined): string | null {
+  if (!url) return null;
+  const resolved = resolveGeminiUsageResponse(url);
+  return resolved && resolved.isGeminiHost && resolved.isUsagePath ? resolved.accountSlot : null;
 }
 
 /**
@@ -265,6 +321,7 @@ export function detectGeminiAccountSlot(rawUrl: string, doc?: Document): string 
     const linkSlots = new Set<string>();
     const links = Array.from(doc.querySelectorAll('a[href]'));
     for (const link of links) {
+      if (link.closest(CONVERSATION_LINK_EXCLUDE_SELECTOR)) continue;
       const href = link.getAttribute('href');
       if (!href) continue;
       let target: URL;
@@ -295,7 +352,7 @@ export function detectGeminiAccountSlot(rawUrl: string, doc?: Document): string 
       return [...linkSlots][0];
     }
 
-    if (doc.querySelector(SIGNED_IN_SELECTOR)) {
+    if (linkSlots.size === 0 && doc.querySelector(SIGNED_IN_SELECTOR)) {
       return 'u:0';
     }
   }
@@ -325,25 +382,35 @@ export function classifyGeminiUsageLabel(
  */
 export function parseGeminiPercentage(text: string): { pct: number; rawPct: number } | null {
   const normalized = text.normalize('NFKC');
-  const re = /(\d{1,3}(?:[.,]\d+)?)\s*%/g;
+  PERCENT_TOKEN_RE.lastIndex = 0;
   let fallback: { pct: number; rawPct: number } | null = null;
   let match: RegExpExecArray | null;
 
-  while ((match = re.exec(normalized))) {
-    const raw = Number(match[1].replace(',', '.'));
+  while ((match = PERCENT_TOKEN_RE.exec(normalized))) {
+    const rawToken = match[1];
+    // Reject multi-separator tokens (e.g. "12.34.5%") and thousands-grouped numbers (e.g. "1,000%").
+    if (/[.,].*[.,]/.test(rawToken) || /^[+\-\u2212]?\d+,\d{3}$/.test(rawToken)) continue;
+    const raw = Number(rawToken.replace('\u2212', '-').replace(',', '.'));
     if (!Number.isFinite(raw) || raw < 0 || raw > 100) continue;
 
-    // Inspect a local context window around this match to handle "used" vs "remaining" wording.
-    const start = Math.max(0, match.index - 20);
-    const end = Math.min(normalized.length, match.index + match[0].length + 24);
-    const context = normalized.slice(start, end);
+    // Determine polarity strictly from a qualifier directly attached to this percentage,
+    // ignoring row labels (e.g. "現在の使用量 残り 25%") and reset phrases (e.g. "12% 3 hours left").
+    const before = normalized.slice(0, match.index);
+    const after = normalized.slice(match.index + match[0].length);
 
-    if (USED_WORD_RE.test(context)) {
+    if (TRAILING_USED_RE.test(after)) {
       return { pct: clampPct(Math.round(raw)), rawPct: raw };
     }
-    if (REMAINING_WORD_RE.test(context)) {
+    if (TRAILING_REMAINING_RE.test(after)) {
       const used = 100 - raw;
       return { pct: clampPct(Math.round(used)), rawPct: used };
+    }
+    if (LEADING_REMAINING_RE.test(before)) {
+      const used = 100 - raw;
+      return { pct: clampPct(Math.round(used)), rawPct: used };
+    }
+    if (LEADING_USED_RE.test(before)) {
+      return { pct: clampPct(Math.round(raw)), rawPct: raw };
     }
     if (!fallback) {
       fallback = { pct: clampPct(Math.round(raw)), rawPct: raw };
@@ -351,6 +418,26 @@ export function parseGeminiPercentage(text: string): { pct: number; rawPct: numb
   }
 
   return fallback;
+}
+
+function getSpacedRowText(row: Element): string {
+  const parts: string[] = [];
+  const walk = (node: Node) => {
+    if (node.nodeType === 3) {
+      const text = node.textContent?.trim();
+      if (text) parts.push(text);
+      return;
+    }
+    if (node.nodeType === 1) {
+      const el = node as Element;
+      if (el.tagName === 'BUTTON') return;
+      for (const child of Array.from(el.childNodes)) {
+        walk(child);
+      }
+    }
+  };
+  walk(row);
+  return parts.join(' ');
 }
 
 function normalizeWhitespace(value: string): string {
@@ -477,11 +564,12 @@ export function scrapeGeminiUsagePage(
 
   for (const row of rows) {
     const rawText = row.textContent || '';
-    const bucket = classifyGeminiUsageLabel(rawText);
+    const spacedText = getSpacedRowText(row);
+    const bucket = classifyGeminiUsageLabel(spacedText || rawText);
     if (!bucket || seen.has(bucket.bucketId)) continue;
 
     // Prefer explicit `%` text (matches Gemini's live UI), fall back to ARIA progressbar values if present.
-    const parsedPct = parseGeminiPercentage(rawText) ?? readAriaProgressPct(row);
+    const parsedPct = parseGeminiPercentage(spacedText || rawText) ?? readAriaProgressPct(row);
     if (!parsedPct) continue;
 
     const resetText = extractResetText(row, rawText);
