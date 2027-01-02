@@ -16,6 +16,15 @@ import {
   warnedItem,
 } from '@/lib/storage';
 import { pickClaudeOrg } from '@/lib/claude-org';
+import {
+  computeGeminiUsageView,
+  getGeminiUsageState,
+  isGeminiUsagePath,
+  mergeGeminiUsageSnapshot,
+  mutateGeminiUsage,
+  reconcileGeminiAccount,
+  sanitizeGeminiWindows,
+} from '@/lib/gemini-usage';
 import { SITE_URLS } from '@/lib/site';
 import { detectProvider, PROVIDER_IDS, PROVIDERS } from '@/lib/providers';
 import { usageFor } from '@/lib/usage';
@@ -847,6 +856,134 @@ export default defineBackground(() => {
       browser.tabs
         .create({ url: 'https://claude.ai/settings/usage' })
         .then(() => sendResponse({ ok: true }));
+      return true;
+    }
+
+    const validGeminiSlot = (value: unknown): string | null =>
+      typeof value === 'string' && /^u:\d+$/.test(value) ? value : null;
+
+    const isGeminiSender = (tab: { id?: number; url?: string } | undefined): boolean => {
+      if (!tab?.id || !tab.url) return false;
+      try {
+        return detectProvider(new URL(tab.url).hostname) === 'gemini';
+      } catch {
+        return false;
+      }
+    };
+
+    const isGeminiUsageTabUrl = (url: string | undefined): boolean => {
+      if (!url) return false;
+      try {
+        const parsed = new URL(url);
+        return detectProvider(parsed.hostname) === 'gemini' && isGeminiUsagePath(parsed.pathname);
+      } catch {
+        return false;
+      }
+    };
+
+    const focusUsageTab = async (tab: { id?: number; windowId?: number }): Promise<void> => {
+      if (!tab.id) return;
+      if (tab.windowId != null) {
+        await browser.windows.update(tab.windowId, { focused: true }).catch(() => {});
+      }
+      await browser.tabs.update(tab.id, { active: true }).catch(() => {});
+    };
+
+    if (msg?.type === 'CHECK_GEMINI_ACCOUNT') {
+      if (!isGeminiSender(sender.tab)) {
+        sendResponse({ ok: false, error: 'Unauthorized tab sender' });
+        return false;
+      }
+      const slot = validGeminiSlot(msg.accountSlot);
+      mutateGeminiUsage((st) => reconcileGeminiAccount(st, slot))
+        .then((next) => sendResponse({ ok: true, view: computeGeminiUsageView(next) }))
+        .catch(() => sendResponse({ ok: false }));
+      return true;
+    }
+
+    if (msg?.type === 'INGEST_GEMINI_USAGE') {
+      if (!isGeminiSender(sender.tab)) {
+        sendResponse({ ok: false, error: 'Unauthorized tab sender' });
+        return false;
+      }
+      const now = Date.now();
+      const slot = validGeminiSlot(msg.accountSlot);
+      const planTier = typeof msg.planTier === 'string' && msg.planTier.length <= 32 ? msg.planTier.trim() : null;
+      const mode = msg.mode === 'explicit_sync' ? 'explicit_sync' : 'passive';
+      const windows = sanitizeGeminiWindows(msg.windows, now);
+      mutateGeminiUsage((st) => mergeGeminiUsageSnapshot(st, { accountSlot: slot, planTier, windows, mode }, now))
+        .then((next) => sendResponse({ ok: true, view: computeGeminiUsageView(next) }))
+        .catch(() => sendResponse({ ok: false }));
+      return true;
+    }
+
+    if (msg?.type === 'GET_GEMINI_USAGE') {
+      getGeminiUsageState()
+        .then((st) => sendResponse({ ok: true, view: computeGeminiUsageView(st) }))
+        .catch(() => sendResponse({ ok: false }));
+      return true;
+    }
+
+    if (msg?.type === 'OPEN_GEMINI_USAGE') {
+      (async () => {
+        const tabs = await browser.tabs.query({ url: 'https://gemini.google.com/*' }).catch(() => []);
+        const usageTab = tabs.find((t) => isGeminiUsageTabUrl(t.url));
+        if (usageTab?.id) {
+          await focusUsageTab(usageTab);
+          sendResponse({ ok: true, reusedTab: true });
+          return;
+        }
+        await browser.tabs.create({ url: 'https://gemini.google.com/usage' });
+        sendResponse({ ok: true, reusedTab: false });
+      })().catch(() => sendResponse({ ok: false }));
+      return true;
+    }
+
+    if (msg?.type === 'SYNC_GEMINI_USAGE') {
+      (async () => {
+        const tabs = await browser.tabs.query({ url: 'https://gemini.google.com/*' }).catch(() => []);
+        const activeUsageTab = tabs.find((t) => t.active && isGeminiUsageTabUrl(t.url));
+        const activeGeminiTab = tabs.find((t) => t.active);
+        const usageTab = activeUsageTab ?? tabs.find((t) => isGeminiUsageTabUrl(t.url));
+        const targetTab = activeUsageTab ?? activeGeminiTab ?? usageTab ?? tabs[0];
+        if (targetTab?.id) {
+          const rawRes: unknown = await browser.tabs
+            .sendMessage(targetTab.id, { type: 'SYNC_GEMINI_SAME_ORIGIN' })
+            .catch(() => null);
+          const res =
+            rawRes && typeof rawRes === 'object' && !Array.isArray(rawRes)
+              ? (rawRes as Record<string, unknown>)
+              : null;
+          if (res) {
+            const now = Date.now();
+            const slot = validGeminiSlot(res.accountSlot);
+            const windows = sanitizeGeminiWindows(res.windows, now);
+            if (res.ok === true && slot && windows.length > 0) {
+              const planTier =
+                typeof res.planTier === 'string' && res.planTier.length <= 32 ? res.planTier.trim() : null;
+              const mode = res.mode === 'passive' ? 'passive' : 'explicit_sync';
+              const next = await mutateGeminiUsage((st) =>
+                mergeGeminiUsageSnapshot(st, { accountSlot: slot, planTier, windows, mode }, now),
+              );
+              sendResponse({ ok: true, view: computeGeminiUsageView(next) });
+              return;
+            }
+            if (slot === null || windows.length === 0) {
+              await mutateGeminiUsage((st) => reconcileGeminiAccount(st, slot));
+            }
+          }
+        }
+        const state = await getGeminiUsageState();
+        if (msg.openTabIfNeeded) {
+          if (usageTab?.id) {
+            await focusUsageTab(usageTab);
+            await browser.tabs.reload(usageTab.id).catch(() => {});
+          } else {
+            await browser.tabs.create({ url: 'https://gemini.google.com/usage' }).catch(() => {});
+          }
+        }
+        sendResponse({ ok: false, needsUsageTab: true, view: computeGeminiUsageView(state) });
+      })().catch(() => sendResponse({ ok: false }));
       return true;
     }
 
